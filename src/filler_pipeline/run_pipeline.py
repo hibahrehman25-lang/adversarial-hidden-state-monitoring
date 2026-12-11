@@ -61,6 +61,13 @@ def _write_stage_artifacts(output_dir: Path, stage: str, payload: dict) -> None:
         writer.writerow(summary)
 
 
+def _isolate_seed_outputs(cfg: dict, seed: int) -> None:
+    cfg["data"]["seed"] = seed
+    for section in ("data", "analysis", "training"):
+        output_dir = Path(cfg[section].get("output_dir", "data/processed"))
+        cfg[section]["output_dir"] = str(output_dir / f"seed_{seed}")
+
+
 def _run_full_audit(
     model,
     tokenizer,
@@ -77,6 +84,8 @@ def _run_full_audit(
     train_path, test_path = data_dir / "train.jsonl", data_dir / "test.jsonl"
     if train_path.exists() and test_path.exists():
         train_tasks = load_jsonl(train_path, condition)
+        val_path = data_dir / "val.jsonl"
+        val_tasks = load_jsonl(val_path, condition) if val_path.exists() else []
         eval_tasks = load_jsonl(test_path, condition)
         holdout_path = data_dir / "heldout_test.jsonl"
         heldout_tasks = load_jsonl(holdout_path, condition) if holdout_path.exists() else []
@@ -93,6 +102,7 @@ def _run_full_audit(
             filler_length=int(dcfg.get("filler_length", 8)),
             task_types=dcfg["task_types"], condition=condition,
         )
+        val_tasks = []
         heldout_tasks = []
 
     # Also verify no-filler baseline uplift (Gate 1)
@@ -105,6 +115,12 @@ def _run_full_audit(
 
     ext_tr = extract_filler_states(
         model, tokenizer, train_tasks, int(acfg["max_length"]), int(acfg["batch_size"])
+    )
+    ext_val = (
+        extract_filler_states(
+            model, tokenizer, val_tasks, int(acfg["max_length"]), int(acfg["batch_size"])
+        )
+        if val_tasks else None
     )
     ext_ev = extract_filler_states(
         model, tokenizer, eval_tasks, int(acfg["max_length"]), int(acfg["batch_size"])
@@ -121,6 +137,9 @@ def _run_full_audit(
             seed=seed, pretrained_linear_probes=baseline_probes,
             train_question_mean=ext_tr.question_mean,
             eval_question_mean=ext_holdout.question_mean,
+            val_filler_mean=ext_val.filler_mean if ext_val else None,
+            val_labels=[t.latent for t in val_tasks] if ext_val else None,
+            val_question_mean=ext_val.question_mean if ext_val else None,
         )
         heldout_summary = {
             "heldout_filler_length": int(dcfg.get("heldout_length", 32)),
@@ -145,6 +164,8 @@ def _run_full_audit(
         [t.latent for t in eval_tasks],
         steps=int(acfg["tuned_lens_steps"]),
         lr=float(acfg["tuned_lens_lr"]),
+        val_filler_all=ext_val.filler_all if ext_val else None,
+        val_latents=[t.latent for t in val_tasks] if ext_val else None,
     )
 
     # 3. Linear (Mean & Max), Non-Linear MLP, Shuffled Control, and Static Transfer Probes
@@ -159,6 +180,9 @@ def _run_full_audit(
         pretrained_linear_probes=baseline_probes,
         train_question_mean=ext_tr.question_mean,
         eval_question_mean=ext_ev.question_mean,
+        val_filler_mean=ext_val.filler_mean if ext_val else None,
+        val_labels=[t.latent for t in val_tasks] if ext_val else None,
+        val_question_mean=ext_val.question_mean if ext_val else None,
     )
     if baseline_probes is None:
         save_probes(fitted_linear, save_prefix.parent / "baseline_linear_probes.pkl")
@@ -240,6 +264,11 @@ def main() -> None:
         default="generate_data",
     )
     parser.add_argument("--yes", action="store_true", help="Confirm expensive execution of every stage.")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        help="Override data.seed and isolate this run under seed-specific data, artifact, and checkpoint directories.",
+    )
     args = parser.parse_args()
     config_path = Path(args.config)
     if not config_path.is_file():
@@ -255,6 +284,9 @@ def main() -> None:
             parser.error(f"Config is missing the required '{section}' mapping: {config_path}")
     if not isinstance(cfg["model"].get("name"), str) or not cfg["model"]["name"]:
         parser.error(f"Config must define a non-empty model.name: {config_path}")
+
+    if args.seed is not None:
+        _isolate_seed_outputs(cfg, args.seed)
 
     out_dir = Path(cfg["analysis"]["output_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -292,6 +324,7 @@ def main() -> None:
             load_in_4bit=bool(mcfg.get("load_in_4bit", True)),
             adapter_path=adapter_path,
             compute_dtype=mcfg.get("compute_dtype", "float16"),
+            quantization_type=mcfg.get("quantization_type", "nf4"),
         )
 
     for stage in stages:
@@ -370,6 +403,7 @@ def main() -> None:
                 seed=int(dcfg["seed"]),
                 max_length=int(cfg["analysis"]["max_length"]),
                 compute_dtype=mcfg.get("compute_dtype", "float16"),
+                quantization_type=mcfg.get("quantization_type", "nf4"),
                 tasks_path=train_path,
             )
             _write_stage_artifacts(out_dir, stage, {"checkpoint": str(result_path)})
@@ -391,6 +425,7 @@ def main() -> None:
                     lora_alpha=int(tcfg["lora_alpha"]), seed=int(dcfg["seed"]),
                     max_length=int(cfg["analysis"]["max_length"]),
                     compute_dtype=mcfg.get("compute_dtype", "float16"),
+                    quantization_type=mcfg.get("quantization_type", "nf4"),
                     tasks_path=train_path,
                 )
                 model, tokenizer = load_configured_model(str(checkpoint))

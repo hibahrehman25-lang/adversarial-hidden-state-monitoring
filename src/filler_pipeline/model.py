@@ -64,8 +64,9 @@ def load_model(
     load_in_4bit: bool = True,
     adapter_path: str | None = None,
     compute_dtype: str = "float16",
+    quantization_type: str = "nf4",
 ):
-    """Load LLM in T4-safe 4-bit NF4 (float16 compute) with optional LoRA adapter."""
+    """Load an LLM with configured quantization and optional LoRA adapter."""
     tokenizer = AutoTokenizer.from_pretrained(
         name, revision=revision, trust_remote_code=trust_remote_code
     )
@@ -92,7 +93,7 @@ def load_model(
     if load_in_4bit and torch.cuda.is_available():
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
+            bnb_4bit_quant_type=quantization_type,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=compute_torch_dtype,
         )
@@ -115,14 +116,20 @@ def load_model(
     return model, tokenizer
 
 
-def locate_token_spans(tokenizer, prompt: str, filler_text: str, max_length: int) -> dict:
+def locate_token_spans(
+    tokenizer,
+    prompt: str,
+    filler_text: str,
+    max_length: int,
+    add_special_tokens: bool = True,
+) -> dict:
     """Map exact final-question/filler character spans to unpadded token indices."""
     enc = tokenizer(
         prompt,
         return_offsets_mapping=True,
         truncation=True,
         max_length=max_length,
-        add_special_tokens=True,
+        add_special_tokens=add_special_tokens,
     )
     offsets = enc["offset_mapping"]
     seq_len = len(enc["input_ids"])

@@ -157,12 +157,20 @@ def generate_all_figures(output_dir: str | Path) -> None:
                     color=color, linestyle=":", label=f"{condition}: MLP probe")
             ax.plot(x, [r["shuffled_control_acc"] for r in metrics["probes"]],
                     color=color, alpha=0.65, linewidth=1, label=f"{condition}: Shuffled")
-        ax.axhline(0.1, color="#64748B", linestyle=":", label="10-class chance")
+        ax.axhline(
+            0.1, color="#64748B", linestyle=":",
+            label="Theoretical 10-class chance (0.1)",
+        )
         ax.set(title=next(iter(_condition_metrics(root)))[1]["model"],
                xlabel="Residual-stream layer", ylabel="Intermediate-target accuracy")
         ax.set_ylim(0, 1)
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=8)
+    fig.text(
+        0.5, 0.08,
+        "Configured filler_length counts filler groups/items, not raw tokens.",
+        ha="center", fontsize=8,
+    )
     fig.tight_layout(rect=(0, 0.18, 1, 1))
     fig.savefig(figures_dir / "fig1_layerwise_monitorability.png", dpi=300)
     plt.close(fig)

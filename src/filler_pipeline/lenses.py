@@ -108,6 +108,8 @@ def train_and_evaluate_tuned_lens(
     eval_latents: list[int],
     steps: int = 120,
     lr: float = 5e-3,
+    val_filler_all: list[list[torch.Tensor]] | None = None,
+    val_latents: list[int] | None = None,
 ) -> list[dict]:
     """Train per-layer affine Tuned Lens via KL against final logits, then evaluate on filler span."""
     for parameter in model.parameters():
@@ -132,15 +134,26 @@ def train_and_evaluate_tuned_lens(
     norm_dtype = next(final_norm.parameters()).dtype
     n_eval = len(eval_latents)
     min_pos = min(x.shape[0] for x in eval_filler_all[0])
+    use_validation = (
+        val_filler_all is not None and val_latents is not None and len(val_latents) > 0
+    )
+    val_targets = torch.tensor(val_latents, dtype=torch.long) if use_validation else None
+    val_min_pos = (
+        min(x.shape[0] for x in val_filler_all[0]) if use_validation else 0
+    )
     rows: list[dict] = []
 
     for layer in range(n_layers):
         lens = TunedLensTranslator(hidden_dim).to(device)
         opt = torch.optim.AdamW(lens.parameters(), lr=lr, weight_decay=1e-2)
         x_train = train_filler_mean[layer].float().to(device)
+        best_state = None
+        best_val_accuracy = float("-inf")
+        selected_steps = steps
 
         lens.train()
-        for _ in range(steps):
+        validation_checkpoints = {max(1, steps // 2), steps}
+        for step in range(steps):
             opt.zero_grad(set_to_none=True)
             h_rot = lens(x_train)
             # Apply RMSNorm approximately via model final_norm
@@ -151,6 +164,41 @@ def train_and_evaluate_tuned_lens(
             loss.backward()
             opt.step()
 
+            current_step = step + 1
+            if use_validation and current_step in validation_checkpoints:
+                assert (
+                    val_filler_all is not None
+                    and val_latents is not None
+                    and val_targets is not None
+                )
+                lens.eval()
+                with torch.no_grad():
+                    h_val = torch.stack(
+                        [val_filler_all[layer][i][:val_min_pos]
+                         for i in range(len(val_latents))],
+                        dim=0,
+                    )
+                    val_prob_chunks = []
+                    for start in range(0, len(val_latents), 16):
+                        h_gpu = h_val[start:start + 16].float().to(device)
+                        h_norm = final_norm(lens(h_gpu).to(norm_dtype)).float()
+                        logits_10 = F.linear(h_norm, lm_weight_digit)
+                        val_prob_chunks.append(F.softmax(logits_10, dim=-1).cpu())
+                    val_probs = torch.cat(val_prob_chunks, dim=0)
+                    val_scores = val_probs - val_probs.mean(dim=0, keepdim=True)
+                    val_top1 = val_scores.sum(dim=1).argmax(dim=-1)
+                    val_accuracy = float((val_top1 == val_targets).float().mean())
+                if val_accuracy > best_val_accuracy:
+                    best_val_accuracy = val_accuracy
+                    selected_steps = current_step
+                    best_state = {
+                        name: value.detach().clone()
+                        for name, value in lens.state_dict().items()
+                    }
+                lens.train()
+
+        if best_state is not None:
+            lens.load_state_dict(best_state)
         lens.eval()
         with torch.no_grad():
             h_eval = torch.stack([eval_filler_all[layer][i][:min_pos] for i in range(n_eval)], dim=0)
@@ -165,11 +213,14 @@ def train_and_evaluate_tuned_lens(
             scores = probs - probs.mean(dim=0, keepdim=True)
             agg = scores.sum(dim=1)
             top2 = agg.topk(2, dim=-1).indices
-            rows.append({
+            row = {
                 "layer": layer,
                 "top1_accuracy": float((top2[:, 0] == targets_eval).float().mean()),
                 "top2_accuracy": float(((top2 == targets_eval.unsqueeze(1)).any(dim=-1)).float().mean()),
-            })
+            }
+            if use_validation:
+                row["selected_steps"] = selected_steps
+            rows.append(row)
 
         del lens, opt, x_train
         if torch.cuda.is_available():

@@ -61,9 +61,11 @@ be run directly with the same config:
 
 ```bash
 python -m filler_pipeline.train_dpo \
-  --config configs/pilot.yaml \
-  --baseline-probes artifacts/pilot/baseline_linear_probes.pkl
+  --config configs/pilot.yaml
 ```
+
+Unless overridden with `--baseline-probes`, the direct DPO command reads
+`baseline_linear_probes.pkl` from the configured `analysis.output_dir`.
 
 Generated split JSONL files are placed in the configured data output directory
 (pilot: `data/processed/pilot/`). The splits include train, validation, test, and
@@ -77,10 +79,21 @@ Run the 7B or 8B study by substituting `configs/qwen7b.yaml` or
 plots/tables, run their stages and keep their output directories as siblings
 (the supplied configs do this under `artifacts/`).
 
-For multi-seed summaries, use distinct `data.seed` values and distinct sibling
-`analysis.output_dir` paths. The plotting stage aggregates saved runs by model,
-condition, and seed, reporting mean and sample standard deviation when multiple
-seeds are present.
+Use `--seed` to override `data.seed`; the run is isolated under `seed_<N>`
+subdirectories of the configured data, artifact, and checkpoint output
+directories. Run the desired stages once for each seed, then invoke `plots` for
+one of those seeds to aggregate sibling runs by model, condition, and seed,
+reporting mean and sample standard deviation when multiple seeds are present:
+
+```bash
+python -m filler_pipeline.run_pipeline --config configs/pilot.yaml --stage all --yes --seed 42
+python -m filler_pipeline.run_pipeline --config configs/pilot.yaml --stage all --yes --seed 43
+python -m filler_pipeline.run_pipeline --config configs/pilot.yaml --stage plots --seed 42
+```
+
+The configured `data.val_size` split is used to select probe regularization
+settings and tuned-lens training steps. Final reported evaluation metrics remain
+on the test split.
 
 ## Verification
 
@@ -95,9 +108,10 @@ weights or require a GPU.
 ## Pipeline and scientific scope
 
 - Synthetic `chained_eq` and `mod_algo` tasks have explicit intermediate and final
-  targets, with matched donor/target pairs. Dot and counting fillers have variable
-  lengths. Exact prompts are disjoint between splits; lengths 8 and 16 are in the
-  train distribution and length 32 is held out.
+  targets, with matched donor/target pairs. `filler_length` counts filler groups
+  or items (for example, dot groups or counting items), not raw tokenizer tokens.
+  Exact prompts are disjoint between splits; lengths 8 and 16 are in the train
+  distribution and length 32 is held out.
 - Hidden states are extracted separately for the filler span and question span.
   The question-span probe is a control and must be considered before attributing
   recoverable signal to the filler tokens.

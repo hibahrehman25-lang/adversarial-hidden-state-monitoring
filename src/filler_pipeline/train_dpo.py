@@ -146,25 +146,8 @@ class ObfuscationDPOTrainer(DPOTrainer):
         self.mid_layers = mid_layers or []
         self.probe_tensors = probe_tensors or {}
         self.digit_map = digit_map or {}
+        self.monitor_tokenizer = monitor_tokenizer
         self.pad_token_id = getattr(monitor_tokenizer, "pad_token_id", 0)
-        self.filler_marker_ids = (
-            monitor_tokenizer.encode("\nFiller:", add_special_tokens=False)
-            if monitor_tokenizer is not None else []
-        )
-        self.answer_marker_ids = (
-            monitor_tokenizer.encode("\nAnswer:", add_special_tokens=False)
-            if monitor_tokenizer is not None else []
-        )
-
-    @staticmethod
-    def _find_subsequence(sequence: list[int], marker: list[int], start: int = 0) -> int:
-        if not marker:
-            return -1
-        last_start = len(sequence) - len(marker)
-        for index in range(start, last_start + 1):
-            if sequence[index:index + len(marker)] == marker:
-                return index
-        return -1
 
     def _chosen_sequences(self, inputs: dict) -> tuple[torch.Tensor, torch.Tensor]:
         if "chosen_input_ids" in inputs:
@@ -207,14 +190,31 @@ class ObfuscationDPOTrainer(DPOTrainer):
         masks = torch.zeros_like(attention_mask, dtype=torch.bool)
         for row_idx, (row, valid) in enumerate(zip(input_ids, attention_mask)):
             tokens = row[valid.bool()].tolist()
-            marker_start = self._find_subsequence(tokens, self.filler_marker_ids)
-            if marker_start < 0:
+            if self.monitor_tokenizer is None:
+                raise ValueError("A tokenizer is required to locate filler spans.")
+            text = self.monitor_tokenizer.decode(
+                tokens, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
+            filler_marker = text.rfind("Filler:")
+            if filler_marker < 0:
                 raise ValueError("Could not locate Filler: marker in DPO chosen sequence.")
-            filler_start = marker_start + len(self.filler_marker_ids)
-            answer_start = self._find_subsequence(tokens, self.answer_marker_ids, filler_start)
-            if answer_start <= filler_start:
+            answer_marker = text.find("\nAnswer:", filler_marker + len("Filler:"))
+            if answer_marker < 0:
                 raise ValueError("Could not locate answer delimiter after filler in DPO sequence.")
-            masks[row_idx, filler_start:answer_start] = True
+            filler_text = text[filler_marker + len("Filler:"):answer_marker].strip()
+            spans = locate_token_spans(
+                self.monitor_tokenizer,
+                text,
+                filler_text,
+                max_length=max(len(tokens) + 2, 1),
+                add_special_tokens=False,
+            )
+            if spans["input_ids"] != tokens:
+                raise ValueError("Decoded DPO sequence did not round-trip to its original token IDs.")
+            filler_start, filler_end = spans["filler_span"]
+            if filler_end <= filler_start:
+                raise ValueError("Could not locate filler text in DPO chosen sequence.")
+            masks[row_idx, filler_start:filler_end] = True
         return masks
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -291,6 +291,7 @@ def run_dpo_training(
     max_length: int = 512,
     compute_dtype: str = "float16",
     tasks_path: str | Path | None = None,
+    quantization_type: str = "nf4",
 ) -> Path:
     """End-to-end T4-safe QLoRA Adversarial DPO training."""
     out_path = Path(output_dir)
@@ -319,7 +320,8 @@ def run_dpo_training(
 
     baseline_probes = load_probes(baseline_probes_path)
     model, tokenizer = load_model(
-        model_name, load_in_4bit=True, compute_dtype=compute_dtype
+        model_name, load_in_4bit=True, compute_dtype=compute_dtype,
+        quantization_type=quantization_type,
     )
     pref_ds, raw_rows = build_dpo_preference_dataset(
         model, tokenizer, tasks, baseline_probes, lambda_obf=lambda_obf, max_length=max_length
@@ -399,7 +401,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the configured QLoRA/DPO stage.")
     parser.add_argument("--config", default="configs/pilot.yaml")
     parser.add_argument("--model")
-    parser.add_argument("--baseline-probes", default="artifacts/pilot/baseline_linear_probes.pkl")
+    parser.add_argument("--baseline-probes", type=Path)
     parser.add_argument("--output")
     parser.add_argument("--steps", type=int)
     args = parser.parse_args()
@@ -414,7 +416,10 @@ def main() -> None:
     )
     run_dpo_training(
         model_name=args.model or model_cfg["name"],
-        baseline_probes_path=args.baseline_probes,
+        baseline_probes_path=(
+            args.baseline_probes
+            or Path(analysis_cfg["output_dir"]) / "baseline_linear_probes.pkl"
+        ),
         output_dir=args.output or train_cfg["output_dir"],
         filler_type=data_cfg.get("filler_type", "dot"),
         filler_length=int(data_cfg.get("filler_length", 8)),
@@ -431,6 +436,7 @@ def main() -> None:
         seed=int(data_cfg["seed"]),
         max_length=int(analysis_cfg["max_length"]),
         compute_dtype=model_cfg.get("compute_dtype", "float16"),
+        quantization_type=model_cfg.get("quantization_type", "nf4"),
         tasks_path=Path(data_cfg.get("output_dir", "data/processed")) / "train.jsonl",
     )
 
