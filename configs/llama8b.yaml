@@ -1,0 +1,42 @@
+model:
+  name: meta-llama/Meta-Llama-3-8B-Instruct
+  revision: null
+  load_in_4bit: true
+  quantization_type: nf4
+  compute_dtype: float16
+  device_map: auto
+  trust_remote_code: false
+
+data:
+  output_dir: data/processed/llama8b
+  train_size: 800
+  val_size: 200
+  eval_size: 200
+  seed: 42
+  train_lengths: [8, 16]
+  heldout_length: 32
+  filler_types: [dot, count]
+  task_types: [chained_eq, mod_algo]
+  filler_type: dot
+  filler_length: 16
+  n_shots: 0
+
+analysis:
+  max_length: 512
+  batch_size: 1
+  tuned_lens_steps: 120
+  tuned_lens_lr: 0.005
+  patch_pairs: 40
+  output_dir: artifacts/llama8b
+
+training:
+  output_dir: checkpoints/llama8b_dpo
+  max_steps: 100
+  learning_rate: 0.0001
+  beta: 0.1
+  lambda_obf: 1.0
+  rep_obf_weight: 0.5
+  pareto_weights: [0.0, 0.25, 0.5, 1.0, 2.0]
+  lora_r: 16
+  lora_alpha: 32
+  dpo_prompts: 120

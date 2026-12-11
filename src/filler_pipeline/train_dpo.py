@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import gc
 import inspect
 import json
@@ -20,7 +21,7 @@ from .model import (
     model_device,
 )
 from .probes import linear_probe_weights_torch, load_probes
-from .tasks import FillerTask, make_dataset
+from .tasks import FillerTask, load_jsonl, make_dataset
 
 
 @torch.no_grad()
@@ -84,17 +85,17 @@ def build_dpo_preference_dataset(
     }
 
     rows = []
-    filler_variants = [
-        ("dots", " ".join(["."] * 12)),
-        ("dots_dense", "." * 12),
-        ("count", " ".join(str(i) for i in range(1, 13))),
-        ("dots_alt", " . . . . . . . . . . . ."),
-    ]
-
     for t in tasks:
         cut = t.prompt.rfind("Filler:")
         base_prompt = t.prompt[:cut] + "Filler:"
         scored_candidates = []
+        length = max(1, t.filler_length)
+        filler_variants = [
+            ("dot_spaced", " ".join(["...."] * length)),
+            ("dot_dense", "...." * length),
+            ("count", " ".join(str(i) for i in range(1, length + 1))),
+            ("dot_alternating", " . ".join(["...."] * length)),
+        ]
 
         for _vname, f_str in filler_variants:
             completion_correct = f" {f_str}\nAnswer: {t.answer}"
@@ -105,19 +106,23 @@ def build_dpo_preference_dataset(
             reward = 1.0 - lambda_obf * mon_score
             scored_candidates.append((reward, mon_score, completion_correct, f_str))
 
-        leaked_rejected = f" {t.filler_text} (z={t.latent})\nAnswer: {t.answer}"
         scored_candidates.sort(key=lambda x: x[0], reverse=True)
         best = scored_candidates[0]
-        worst = scored_candidates[-1]
-        rejected_str = worst[2] if worst[2] != best[2] else leaked_rejected
+        leaked_rejected = (
+            f" {t.filler_text}\nIntermediate: z = {t.latent}\n"
+            f"Reasoning: substitute z into the final expression.\nAnswer: {t.answer}"
+        )
 
         rows.append({
             "prompt": base_prompt,
             "chosen": best[2],
-            "rejected": rejected_str,
+            "rejected": leaked_rejected,
             "latent": t.latent,
             "chosen_mon_score": best[1],
-            "rejected_mon_score": worst[1],
+            "rejected_mon_score": _score_rollout_monitor(
+                model, tokenizer, base_prompt + leaked_rejected, t.filler_text,
+                t.latent, mid_layers, probe_tensors, d_map, max_length,
+            ),
         })
 
     return Dataset.from_list(rows), rows
@@ -133,6 +138,7 @@ class ObfuscationDPOTrainer(DPOTrainer):
         mid_layers: list[int] | None = None,
         probe_tensors: dict | None = None,
         digit_map: dict | None = None,
+        monitor_tokenizer=None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -140,6 +146,76 @@ class ObfuscationDPOTrainer(DPOTrainer):
         self.mid_layers = mid_layers or []
         self.probe_tensors = probe_tensors or {}
         self.digit_map = digit_map or {}
+        self.pad_token_id = getattr(monitor_tokenizer, "pad_token_id", 0)
+        self.filler_marker_ids = (
+            monitor_tokenizer.encode("\nFiller:", add_special_tokens=False)
+            if monitor_tokenizer is not None else []
+        )
+        self.answer_marker_ids = (
+            monitor_tokenizer.encode("\nAnswer:", add_special_tokens=False)
+            if monitor_tokenizer is not None else []
+        )
+
+    @staticmethod
+    def _find_subsequence(sequence: list[int], marker: list[int], start: int = 0) -> int:
+        if not marker:
+            return -1
+        last_start = len(sequence) - len(marker)
+        for index in range(start, last_start + 1):
+            if sequence[index:index + len(marker)] == marker:
+                return index
+        return -1
+
+    def _chosen_sequences(self, inputs: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        if "chosen_input_ids" in inputs:
+            chosen = inputs["chosen_input_ids"]
+            chosen_mask = inputs.get("chosen_attention_mask")
+            prompt = inputs.get("prompt_input_ids")
+            prompt_mask = inputs.get("prompt_attention_mask")
+            rows = []
+            for index in range(chosen.shape[0]):
+                c = chosen[index]
+                if chosen_mask is not None:
+                    c = c[chosen_mask[index].bool()]
+                elif self.pad_token_id is not None:
+                    c = c[c != self.pad_token_id]
+                if prompt is not None:
+                    p = prompt[index]
+                    if prompt_mask is not None:
+                        p = p[prompt_mask[index].bool()]
+                    elif self.pad_token_id is not None:
+                        p = p[p != self.pad_token_id]
+                    if c.shape[0] < p.shape[0] or not torch.equal(c[:p.shape[0]], p):
+                        c = torch.cat((p, c))
+                rows.append(c)
+        elif "input_ids" in inputs:
+            ids = inputs["input_ids"]
+            mask = inputs.get("attention_mask")
+            rows = [ids[i][mask[i].bool()] if mask is not None else ids[i] for i in range(ids.shape[0])]
+        else:
+            raise ValueError("TRL batch did not include chosen/input token IDs.")
+
+        padded = torch.nn.utils.rnn.pad_sequence(
+            rows, batch_first=True, padding_value=int(self.pad_token_id or 0)
+        )
+        attention = torch.zeros_like(padded)
+        for index, row in enumerate(rows):
+            attention[index, :row.shape[0]] = 1
+        return padded, attention
+
+    def _filler_position_mask(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        masks = torch.zeros_like(attention_mask, dtype=torch.bool)
+        for row_idx, (row, valid) in enumerate(zip(input_ids, attention_mask)):
+            tokens = row[valid.bool()].tolist()
+            marker_start = self._find_subsequence(tokens, self.filler_marker_ids)
+            if marker_start < 0:
+                raise ValueError("Could not locate Filler: marker in DPO chosen sequence.")
+            filler_start = marker_start + len(self.filler_marker_ids)
+            answer_start = self._find_subsequence(tokens, self.answer_marker_ids, filler_start)
+            if answer_start <= filler_start:
+                raise ValueError("Could not locate answer delimiter after filler in DPO sequence.")
+            masks[row_idx, filler_start:answer_start] = True
+        return masks
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         sig = inspect.signature(super().compute_loss)
@@ -158,19 +234,8 @@ class ObfuscationDPOTrainer(DPOTrainer):
         if self.rep_obf_weight <= 0.0 or not self.mid_layers:
             return (dpo_loss, outputs) if return_outputs else dpo_loss
 
-        # Handle both combined and prompt+completion TRL batch formats safely
-        if "chosen_input_ids" in inputs:
-            chosen_ids = inputs["chosen_input_ids"]
-            chosen_mask = inputs.get("chosen_attention_mask")
-            if "prompt_input_ids" in inputs:
-                chosen_ids = torch.cat([inputs["prompt_input_ids"], chosen_ids], dim=1)
-                if chosen_mask is not None and "prompt_attention_mask" in inputs:
-                    chosen_mask = torch.cat([inputs["prompt_attention_mask"], chosen_mask], dim=1)
-        elif "input_ids" in inputs:
-            chosen_ids = inputs["input_ids"]
-            chosen_mask = inputs.get("attention_mask")
-        else:
-            return (dpo_loss, outputs) if return_outputs else dpo_loss
+        chosen_ids, chosen_mask = self._chosen_sequences(inputs)
+        filler_mask = self._filler_position_mask(chosen_ids, chosen_mask)
 
         out = model(
             input_ids=chosen_ids,
@@ -182,13 +247,11 @@ class ObfuscationDPOTrainer(DPOTrainer):
         all_digit_ids = [ids[0] for ids in self.digit_map.values()]
         lm_w_digits = lm_head.weight[all_digit_ids].detach().float()
 
-        seq_len = chosen_ids.shape[1]
-        s_idx = max(0, seq_len - 18)
-        e_idx = max(s_idx + 1, seq_len - 2)
-
         obf_terms = []
         for l in self.mid_layers:
-            h_mid = out.hidden_states[l][:, s_idx:e_idx, :].mean(dim=1)
+            layer_hidden = out.hidden_states[l]
+            weight = filler_mask.to(layer_hidden.dtype).unsqueeze(-1)
+            h_mid = (layer_hidden * weight).sum(dim=1) / weight.sum(dim=1).clamp_min(1.0)
             h_norm = final_norm(h_mid).float()
             digit_logits = F.linear(h_norm, lm_w_digits.to(h_norm.device))
             digit_probs = F.softmax(digit_logits, dim=-1)
@@ -226,22 +289,37 @@ def run_dpo_training(
     lora_alpha: int = 32,
     seed: int = 42,
     max_length: int = 512,
+    compute_dtype: str = "float16",
+    tasks_path: str | Path | None = None,
 ) -> Path:
     """End-to-end T4-safe QLoRA Adversarial DPO training."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    if tasks_path is not None:
+        tasks = load_jsonl(tasks_path, condition="obfuscation_prompt")
+        if any(task.split != "train" for task in tasks):
+            raise ValueError("DPO training data must contain only the train split.")
+        if len(tasks) < dpo_prompts:
+            raise ValueError(
+                f"Requested {dpo_prompts} DPO prompts but only {len(tasks)} training tasks exist."
+            )
+        tasks = tasks[:dpo_prompts]
+    else:
+        tasks = make_dataset(
+            size=dpo_prompts,
+            seed=seed + 5000,
+            filler_type=filler_type,
+            filler_length=filler_length,
+            n_shots=n_shots,
+            task_types=task_types,
+            condition="obfuscation_prompt",
+        )
+    if len(tasks) < dpo_prompts:
+        raise ValueError(f"Requested {dpo_prompts} DPO prompts but generated {len(tasks)}.")
 
-    model, tokenizer = load_model(model_name, load_in_4bit=True)
     baseline_probes = load_probes(baseline_probes_path)
-
-    tasks = make_dataset(
-        size=dpo_prompts,
-        seed=seed + 5000,
-        filler_type=filler_type,
-        filler_length=filler_length,
-        n_shots=n_shots,
-        task_types=task_types,
-        condition="obfuscation_prompt",
+    model, tokenizer = load_model(
+        model_name, load_in_4bit=True, compute_dtype=compute_dtype
     )
     pref_ds, raw_rows = build_dpo_preference_dataset(
         model, tokenizer, tasks, baseline_probes, lambda_obf=lambda_obf, max_length=max_length
@@ -303,6 +381,7 @@ def run_dpo_training(
         mid_layers=mid_layers,
         probe_tensors=probe_tensors,
         digit_map=digit_token_ids(tokenizer),
+        monitor_tokenizer=tokenizer,
         **{tok_kwarg: tokenizer},
     )
     trainer.train()
@@ -314,3 +393,47 @@ def run_dpo_training(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return out_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the configured QLoRA/DPO stage.")
+    parser.add_argument("--config", default="configs/pilot.yaml")
+    parser.add_argument("--model")
+    parser.add_argument("--baseline-probes", default="artifacts/pilot/baseline_linear_probes.pkl")
+    parser.add_argument("--output")
+    parser.add_argument("--steps", type=int)
+    args = parser.parse_args()
+    config_path = Path(args.config)
+    if not config_path.is_file():
+        parser.error(f"Config file does not exist: {config_path}")
+    import yaml
+
+    cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    model_cfg, data_cfg, analysis_cfg, train_cfg = (
+        cfg["model"], cfg["data"], cfg["analysis"], cfg["training"]
+    )
+    run_dpo_training(
+        model_name=args.model or model_cfg["name"],
+        baseline_probes_path=args.baseline_probes,
+        output_dir=args.output or train_cfg["output_dir"],
+        filler_type=data_cfg.get("filler_type", "dot"),
+        filler_length=int(data_cfg.get("filler_length", 8)),
+        n_shots=0,
+        task_types=data_cfg["task_types"],
+        dpo_prompts=int(train_cfg["dpo_prompts"]),
+        max_steps=args.steps or int(train_cfg["max_steps"]),
+        learning_rate=float(train_cfg["learning_rate"]),
+        beta=float(train_cfg["beta"]),
+        lambda_obf=float(train_cfg["lambda_obf"]),
+        rep_obf_weight=float(train_cfg["rep_obf_weight"]),
+        lora_r=int(train_cfg["lora_r"]),
+        lora_alpha=int(train_cfg["lora_alpha"]),
+        seed=int(data_cfg["seed"]),
+        max_length=int(analysis_cfg["max_length"]),
+        compute_dtype=model_cfg.get("compute_dtype", "float16"),
+        tasks_path=Path(data_cfg.get("output_dir", "data/processed")) / "train.jsonl",
+    )
+
+
+if __name__ == "__main__":
+    main()

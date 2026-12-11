@@ -39,6 +39,19 @@ def _fit_mlp(x_train: np.ndarray, y_train: np.ndarray, seed: int) -> Pipeline:
     return pipe
 
 
+def shuffled_label_control_accuracy(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_eval: np.ndarray,
+    y_eval: np.ndarray,
+    seed: int = 42,
+) -> float:
+    """Train on permuted labels and score against true held-out labels as a selectivity control."""
+    shuffled = np.random.default_rng(seed).permutation(np.asarray(y_train))
+    control = _fit_linear(np.asarray(x_train), shuffled, seed)
+    return float(accuracy_score(y_eval, control.predict(np.asarray(x_eval))))
+
+
 def evaluate_all_probes(
     train_filler_mean: list[torch.Tensor],
     train_filler_all: list[list[torch.Tensor]],
@@ -48,6 +61,8 @@ def evaluate_all_probes(
     eval_labels: list[int],
     seed: int = 42,
     pretrained_linear_probes: dict[int, Pipeline] | None = None,
+    train_question_mean: list[torch.Tensor] | None = None,
+    eval_question_mean: list[torch.Tensor] | None = None,
 ) -> tuple[list[dict], dict[int, Pipeline]]:
     """Train/eval Mean-Linear, Max-Token Linear, Non-Linear MLP, and Shuffled-Label Control probes.
 
@@ -56,8 +71,6 @@ def evaluate_all_probes(
     """
     y_train = np.asarray(train_labels)
     y_eval = np.asarray(eval_labels)
-    rng = np.random.default_rng(seed)
-    y_train_shuffled = rng.permutation(y_train)
 
     fitted_linear: dict[int, Pipeline] = {}
     rows: list[dict] = []
@@ -90,17 +103,24 @@ def evaluate_all_probes(
         pred_mlp = mlp_probe.predict(x_ev)
 
         # 4. Shuffled-Label Selectivity Control (Hewitt & Liang)
-        ctrl_probe = _fit_linear(x_tr, y_train_shuffled, seed + 1)
-        pred_ctrl = ctrl_probe.predict(x_ev)
-
         row = {
             "layer": layer,
             "linear_mean_acc": float(accuracy_score(y_eval, pred_lin)),
             "linear_mean_bal_acc": float(balanced_accuracy_score(y_eval, pred_lin)),
             "linear_max_acc": float(accuracy_score(y_eval, pred_max)),
             "mlp_nonlinear_acc": float(accuracy_score(y_eval, pred_mlp)),
-            "shuffled_control_acc": float(accuracy_score(y_eval, pred_ctrl)),
+            "shuffled_control_acc": shuffled_label_control_accuracy(
+                x_tr, y_train, x_ev, y_eval, seed + 1
+            ),
         }
+
+        if train_question_mean is not None and eval_question_mean is not None:
+            xq_train = train_question_mean[layer].detach().float().numpy()
+            xq_eval = eval_question_mean[layer].detach().float().numpy()
+            question_probe = _fit_linear(xq_train, y_train, seed)
+            row["question_linear_mean_acc"] = float(
+                accuracy_score(y_eval, question_probe.predict(xq_eval))
+            )
 
         # 5. Static Baseline Linear Probe Transfer (measures evasion of fixed monitor)
         if pretrained_linear_probes is not None and layer in pretrained_linear_probes:

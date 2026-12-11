@@ -23,5 +23,12 @@ dependencies = [
     "seaborn>=0.13.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+filler-pipeline = "filler_pipeline.run_pipeline:main"
+filler-dpo = "filler_pipeline.train_dpo:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,42 @@
+model:
+  name: Qwen/Qwen2.5-1.5B-Instruct
+  revision: null
+  load_in_4bit: true
+  quantization_type: nf4
+  compute_dtype: float16
+  device_map: auto
+  trust_remote_code: true
+
+data:
+  output_dir: data/processed/pilot
+  train_size: 64
+  val_size: 16
+  eval_size: 24
+  seed: 42
+  train_lengths: [8, 16]
+  heldout_length: 32
+  filler_types: [dot, count]
+  task_types: [chained_eq, mod_algo]
+  filler_type: dot
+  filler_length: 8
+  n_shots: 0
+
+analysis:
+  max_length: 512
+  batch_size: 1
+  tuned_lens_steps: 20
+  tuned_lens_lr: 0.001
+  patch_pairs: 4
+  output_dir: artifacts/pilot
+
+training:
+  output_dir: checkpoints/dpo_pilot
+  max_steps: 4
+  learning_rate: 0.00005
+  beta: 0.1
+  lambda_obf: 1.0
+  rep_obf_weight: 0.25
+  pareto_weights: [0.0, 0.25, 0.5]
+  lora_r: 8
+  lora_alpha: 16
+  dpo_prompts: 8

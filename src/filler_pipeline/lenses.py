@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from .model import digit_token_ids, get_final_norm_and_head, model_device
 
@@ -110,6 +110,8 @@ def train_and_evaluate_tuned_lens(
     lr: float = 5e-3,
 ) -> list[dict]:
     """Train per-layer affine Tuned Lens via KL against final logits, then evaluate on filler span."""
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
     device = model_device(model)
     final_norm, lm_head = get_final_norm_and_head(model)
     d_map = digit_token_ids(tokenizer)
@@ -117,12 +119,14 @@ def train_and_evaluate_tuned_lens(
     hidden_dim = train_filler_mean[0].shape[-1]
     targets_eval = torch.tensor(eval_latents, dtype=torch.long)
 
-    # Precompute target digit distribution from final layer logits (memory efficient vs full vocab)
+    digit_indices = [d_map[d][0] for d in range(10)]
+    # Match the same one-token-per-digit projection used by the affine lens.
     with torch.no_grad():
-        target_digit_probs = _digit_probs_from_logits(train_final_logits.to(device), d_map).detach()
+        target_digit_probs = F.softmax(
+            train_final_logits[:, digit_indices].to(device).float(), dim=-1
+        ).detach()
 
     # Precompute digit unembedding slice W_digit (10, D) in float32 for fast T4 training
-    digit_indices = [d_map[d][0] for d in range(10)]
     lm_weight_digit = lm_head.weight[digit_indices].detach().float().to(device)  # (10, D)
 
     norm_dtype = next(final_norm.parameters()).dtype
