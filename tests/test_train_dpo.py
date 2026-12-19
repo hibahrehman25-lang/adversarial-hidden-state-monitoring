@@ -43,6 +43,30 @@ def test_filler_mask_uses_full_text_offsets():
     assert not any(mask[answer_start:])
 
 
+def test_filler_mask_warns_on_token_round_trip_mismatch(monkeypatch, caplog):
+    text = "Question: x\nFiller: ....\nAnswer: 7"
+    input_ids = torch.tensor([[ord(char) for char in text]])
+    attention_mask = torch.ones_like(input_ids)
+    trainer = object.__new__(ObfuscationDPOTrainer)
+    trainer.monitor_tokenizer = CharacterOffsetTokenizer()
+    filler_start = text.index("....")
+    answer_start = text.index("\nAnswer:")
+    monkeypatch.setattr(
+        train_dpo_module,
+        "locate_token_spans",
+        lambda *_args, **_kwargs: {
+            "input_ids": [-1],
+            "filler_span": (filler_start, answer_start),
+        },
+    )
+
+    with caplog.at_level("WARNING"):
+        mask = trainer._filler_position_mask(input_ids, attention_mask)[0].tolist()
+
+    assert all(mask[filler_start:answer_start])
+    assert "did not round-trip exactly" in caplog.text
+
+
 def test_default_baseline_probes_path_uses_configured_artifact_dir(tmp_path, monkeypatch):
     artifact_dir = tmp_path / "custom-artifacts"
     config = {

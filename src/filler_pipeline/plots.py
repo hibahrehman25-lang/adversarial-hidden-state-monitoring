@@ -24,10 +24,10 @@ def _read(path: Path):
 
 
 def _metric_dirs(output_dir: Path) -> list[Path]:
-    candidates = [output_dir, *output_dir.parent.glob("*/")]
+    candidates = [output_dir, *output_dir.glob("seed_*")]
     return sorted({
         path.resolve() for path in candidates
-        if (path / "baseline_metrics.json").is_file()
+        if path.is_dir() and (path / "baseline_metrics.json").is_file()
     })
 
 
@@ -127,8 +127,8 @@ def _save_table(roots: list[Path], table_dir: Path):
 def generate_all_figures(output_dir: str | Path) -> None:
     _publish_style()
     out = Path(output_dir)
-    figures_dir = Path("results") / "figures"
-    tables_dir = Path("results") / "tables"
+    figures_dir = out / "results" / "figures"
+    tables_dir = out / "results" / "tables"
     figures_dir.mkdir(parents=True, exist_ok=True)
     roots = _metric_dirs(out)
     if not roots:

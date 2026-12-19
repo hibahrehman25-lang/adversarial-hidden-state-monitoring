@@ -89,8 +89,10 @@ def _run_full_audit(
         val_tasks = load_jsonl(val_path, condition) if val_path.exists() else []
         eval_tasks = load_jsonl(test_path, condition)
         holdout_path = data_dir / "heldout_test.jsonl"
-        #heldout_tasks = load_jsonl(holdout_path, condition) if holdout_path.exists() else []
-        if heldout_tasks and not skip_heldout:
+        heldout_tasks = (
+            load_jsonl(holdout_path, condition)
+            if holdout_path.exists() and not skip_heldout else []
+        )
     else:
         train_tasks = make_dataset(
             size=int(dcfg["train_size"]), seed=seed,
@@ -381,6 +383,7 @@ def main() -> None:
             summary = _run_full_audit(
                 model, tokenizer, cfg, condition,
                 out_dir / prefix_by_stage[stage], baseline_probes,
+                skip_heldout=args.skip_heldout,
             )
             _write_stage_artifacts(out_dir, stage, summary)
             del model
@@ -439,6 +442,7 @@ def main() -> None:
                 result = _run_full_audit(
                     model, tokenizer, cfg, "obfuscation_prompt",
                     out_dir / f"pareto_w{weight}_metrics", load_probes(probe_path),
+                    skip_heldout=args.skip_heldout,
                 )
                 points.append({
                     "rep_obf_weight": float(weight),

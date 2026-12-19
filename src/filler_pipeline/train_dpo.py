@@ -4,6 +4,7 @@ import argparse
 import gc
 import inspect
 import json
+import logging
 from pathlib import Path
 
 import torch
@@ -210,10 +211,9 @@ class ObfuscationDPOTrainer(DPOTrainer):
                 add_special_tokens=False,
             )
             if spans["input_ids"] != tokens:
-                print(
+                logging.getLogger(__name__).warning(
                     "[train_dpo] Warning: decoded DPO sequence did not round-trip exactly; "
-                    "continuing with located character spans.",
-                    flush=True,
+                    "continuing with located character spans."
                 )
             filler_start, filler_end = spans["filler_span"]
             if filler_end <= filler_start:
