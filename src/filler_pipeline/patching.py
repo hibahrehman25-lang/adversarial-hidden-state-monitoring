@@ -36,7 +36,7 @@ def _generated_answer_with_pathway_mask(
     """Greedy decode while reapplying a causal pathway mask at every generated answer position."""
     device = input_ids.device
     dtype = next(model.parameters()).dtype
-    minimum = torch.finfo(dtype).min
+    minimum = -1e4 if dtype in (torch.float16, torch.bfloat16) else float(torch.finfo(dtype).min)
     generated = input_ids
     answer_start = span[0]
     q0, q1 = question_span
@@ -243,7 +243,6 @@ def cross_layer_activation_transfer(
 
         handle = layers[dst_layer].register_forward_hook(make_transfer_hook(f0, f1, src_act))
         try:
-            model(**enc, return_dict=True)
             transferred_answer = _generated_answer(model, tokenizer, task.prompt, max_length)
             if transferred_answer == task.answer:
                 transfer_ok += 1

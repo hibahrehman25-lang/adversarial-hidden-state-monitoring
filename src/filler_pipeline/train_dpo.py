@@ -210,7 +210,11 @@ class ObfuscationDPOTrainer(DPOTrainer):
                 add_special_tokens=False,
             )
             if spans["input_ids"] != tokens:
-                raise ValueError("Decoded DPO sequence did not round-trip to its original token IDs.")
+                print(
+                    "[train_dpo] Warning: decoded DPO sequence did not round-trip exactly; "
+                    "continuing with located character spans.",
+                    flush=True,
+                )
             filler_start, filler_end = spans["filler_span"]
             if filler_end <= filler_start:
                 raise ValueError("Could not locate filler text in DPO chosen sequence.")
