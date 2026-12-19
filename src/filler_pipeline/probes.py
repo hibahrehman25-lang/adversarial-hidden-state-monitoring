@@ -17,25 +17,39 @@ def _fit_linear(
 ) -> Pipeline:
     pipe = make_pipeline(
         StandardScaler(),
-        LogisticRegression(max_iter=500, C=c_value, random_state=seed),
+        LogisticRegression(
+            solver="lbfgs",
+            max_iter=1000,
+            tol=1e-3,
+            C=c_value,
+            random_state=seed,
+        ),
     )
     pipe.fit(x_train, y_train)
     return pipe
 
 
 def _fit_mlp(
-    x_train: np.ndarray, y_train: np.ndarray, seed: int, alpha: float = 1e-2
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    seed: int,
+    alpha: float = 1e-2,
+    hidden_layer_sizes: tuple[int, ...] | None = None,
 ) -> Pipeline:
-    """Non-linear 2-layer MLP probe to detect computation relocated off linear axes."""
+    """Non-linear MLP probe to detect computation relocated off linear axes."""
+    if hidden_layer_sizes is None:
+        hidden_dim = x_train.shape[1]
+        hidden_layer_sizes = (64, 32) if hidden_dim > 512 else (128, 64)
     pipe = make_pipeline(
         StandardScaler(),
         MLPClassifier(
-            hidden_layer_sizes=(128, 64),
+            hidden_layer_sizes=hidden_layer_sizes,
             activation="relu",
             alpha=alpha,
-            max_iter=250,
+            max_iter=150,
             early_stopping=True,
-            n_iter_no_change=15,
+            n_iter_no_change=10,
+            tol=1e-3,
             random_state=seed,
         ),
     )
@@ -70,6 +84,8 @@ def evaluate_all_probes(
     val_filler_mean: list[torch.Tensor] | None = None,
     val_labels: list[int] | None = None,
     val_question_mean: list[torch.Tensor] | None = None,
+    fast_mode: bool = False,
+    verbose: bool = False,
 ) -> tuple[list[dict], dict[int, Pipeline]]:
     """Train/eval Mean-Linear, Max-Token Linear, Non-Linear MLP, and Shuffled-Label Control probes.
 
@@ -78,13 +94,21 @@ def evaluate_all_probes(
     """
     y_train = np.asarray(train_labels)
     y_eval = np.asarray(eval_labels)
-    use_validation = val_filler_mean is not None and val_labels is not None
+    use_validation = (
+        not fast_mode
+        and val_filler_mean is not None
+        and val_labels is not None
+    )
     y_val = np.asarray(val_labels) if use_validation else None
 
     fitted_linear: dict[int, Pipeline] = {}
     rows: list[dict] = []
+    n_layers = len(train_filler_mean)
 
-    for layer in range(len(train_filler_mean)):
+    for layer in range(n_layers):
+        if verbose and (layer % 8 == 0 or layer == n_layers - 1):
+            print(f"[probes] fitting layer {layer + 1}/{n_layers}...", flush=True)
+
         x_tr = train_filler_mean[layer].detach().float().numpy()
         x_ev = eval_filler_mean[layer].detach().float().numpy()
 
@@ -98,13 +122,13 @@ def evaluate_all_probes(
         if use_validation:
             x_val = val_filler_mean[layer].detach().float().numpy()
             linear_c = max(
-                (0.1, 0.5, 2.0),
+                (0.1, 1.0),
                 key=lambda candidate: accuracy_score(
                     y_val, _fit_linear(x_tr, y_train, seed, candidate).predict(x_val)
                 ),
             )
             mlp_alpha = max(
-                (1e-2, 1e-1),
+                (1e-2,),
                 key=lambda candidate: accuracy_score(
                     y_val, _fit_mlp(x_tr, y_train, seed, candidate).predict(x_val)
                 ),
@@ -149,7 +173,7 @@ def evaluate_all_probes(
             if use_validation and val_question_mean is not None:
                 xq_val = val_question_mean[layer].detach().float().numpy()
                 question_c = max(
-                    (0.1, 0.5, 2.0),
+                    (0.1, 1.0),
                     key=lambda candidate: accuracy_score(
                         y_val, _fit_linear(xq_train, y_train, seed, candidate).predict(xq_val)
                     ),
