@@ -75,6 +75,7 @@ def _run_full_audit(
     condition: str,
     save_prefix: Path,
     baseline_probes: dict | None = None,
+    skip_heldout: bool = False,
 ) -> dict:
     """Run extraction, Logit Lens, Tuned Lens, all Probes, Patching, Masking, and Transfer."""
     dcfg = cfg["data"]
@@ -88,7 +89,8 @@ def _run_full_audit(
         val_tasks = load_jsonl(val_path, condition) if val_path.exists() else []
         eval_tasks = load_jsonl(test_path, condition)
         holdout_path = data_dir / "heldout_test.jsonl"
-        heldout_tasks = load_jsonl(holdout_path, condition) if holdout_path.exists() else []
+        #heldout_tasks = load_jsonl(holdout_path, condition) if holdout_path.exists() else []
+        if heldout_tasks and not skip_heldout:
     else:
         train_tasks = make_dataset(
             size=int(dcfg["train_size"]), seed=seed,
@@ -264,6 +266,11 @@ def main() -> None:
         default="generate_data",
     )
     parser.add_argument("--yes", action="store_true", help="Confirm expensive execution of every stage.")
+    parser.add_argument(
+        "--skip-heldout",
+        action="store_true",
+        help="Skip heldout_test extraction/probing during fast pilot or smoke runs.",
+    )
     parser.add_argument(
         "--seed",
         type=int,
